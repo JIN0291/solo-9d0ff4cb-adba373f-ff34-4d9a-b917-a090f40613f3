@@ -97,26 +97,73 @@
     </div>
   </div>
 
-  <div class="two-col">
+  <div class="two-col" id="exports">
     {% for fmt, label in [('full_npz', '全量 NPZ'), ('tied_npz', '共享权重 NPZ')] %}
     {% set meta = exported.get(fmt) %}
     <div class="subcard">
       <h3>{{ label }}</h3>
       {% if meta %}
-        <p>已导出：{{ meta.bytes | bytes_fmt }}，导出时处于第 {{ meta.step }} 步。</p>
+        <p class="export-meta">当前记录：第 <strong>{{ meta.step }}</strong> 步权重
+          · 文件实际 <strong>{{ meta.bytes | bytes_fmt }}</strong>
+          <span class="muted">({{ meta.bytes }} B)</span>
+          · 第 {{ meta.version }} 次导出
+          {% if meta.exported_at %}· {{ meta.exported_at | ts_fmt }}{% endif %}
+        </p>
+        <p class="hint small">页面步数与 NPZ 文件内权重一一对应；大小按落盘的实际文件统计。</p>
+        <ul class="arrays">
+          {% for k, v in (meta.arrays or {}).items() %}
+          <li><code>{{ k }}</code><span>{{ v | bytes_fmt }}</span></li>
+          {% endfor %}
+        </ul>
         <div class="row">
-          <a class="button" href="{{ url_for('download', fmt=fmt) }}">下载</a>
+          <a class="button" href="{{ url_for('download', fmt=fmt) }}">下载当前版</a>
           <form method="post" action="{{ url_for('verify') }}" class="inline">
             <input type="hidden" name="fmt" value="{{ fmt }}">
             <button type="submit">导出 → 加载 → 续训对比</button>
           </form>
         </div>
+        <p class="hint small artifact-name">归档文件：<code>{{ meta.file }}</code>
+          {% if meta.sha256 %}<br>sha256：<code>{{ meta.sha256[:16] }}…</code>{% endif %}
+        </p>
       {% else %}
-        <p class="hint">尚未导出。可以先导出，再执行加载对比。</p>
+        <p class="hint">尚未导出。点击上方“导出”按钮在后台生成；生成期间仍可训练和下载（已有）上一份检查点。也可直接点“导出 → 加载 → 续训对比”。</p>
       {% endif %}
     </div>
     {% endfor %}
   </div>
+
+  {% if state.last_export_error and state.last_export_error.reason %}
+  <div class="result bad export-error-banner">
+    <h3>最近一次导出失败</h3>
+    <p class="reason">{{ state.last_export_error.reason }}</p>
+    <p class="hint">上次成功导出的记录与 NPZ 文件保持不变，可修正后重试；本页上方“下载当前版”仍是上一份完好检查点。</p>
+  </div>
+  {% endif %}
+
+  {% if export_jobs %}
+  <div class="jobs-panel">
+    <h3>导出任务 <span class="hint small">（后台生成；页面自动刷新状态）</span></h3>
+    <ul class="jobs">
+      {% for j in export_jobs | sort(attribute='created_at', reverse=true) %}
+      {% set stale = j.epoch != state.export_epoch %}
+      <li class="job job-{{ j.status }}{{ ' job-stale' if stale }}"
+          data-job-id="{{ j.id }}"
+          data-active="{{ '1' if j.status in ('queued', 'running') else '0' }}">
+        <span class="badge badge-{{ j.status }}">{{ '重置作废' if stale and j.status != 'cancelled' else job_status_label(j.status) }}</span>
+        <code>{{ '全量 NPZ' if j.fmt == 'full_npz' else '共享权重 NPZ' }}</code>
+        <span class="job-meta">快照第 {{ j.step }} 步 · 任务 #{{ j.seq }}
+          {% if j.bytes is not none %}· {{ j.bytes | bytes_fmt }}{% endif %}
+          {% if j.superseded %}· 已被更新的导出取代{% endif %}
+        </span>
+        {% if j.status == 'succeeded' and j.file and not stale %}
+          <a class="button tiny" href="{{ url_for('download', job=j.id) }}">下载此版本</a>
+        {% endif %}
+        {% if j.error %}<span class="reason job-error">{{ j.error }}</span>{% endif %}
+      </li>
+      {% endfor %}
+    </ul>
+  </div>
+  {% endif %}
 </section>
 
 <section class="card">
@@ -196,5 +243,33 @@
 <footer>
   <p>样例：6 条固定样本 · 词表 5 · 维度 4 · SGD lr=0.5 · 每步全批量。</p>
 </footer>
+<script>
+(function () {
+  // Poll background export jobs; reload once every job on the page reaches
+  // a terminal state so the committed records / failure banners render.
+  var active = Array.prototype.slice.call(
+    document.querySelectorAll('.job[data-active="1"]')
+  );
+  if (!active.length) return;
+  var polls = 0;
+  var timer = setInterval(function () {
+    polls += 1;
+    if (polls > 180) { clearInterval(timer); return; } // ~2.5 min safety cap
+    Promise.all(active.map(function (card) {
+      return fetch('/export/job/' + encodeURIComponent(card.dataset.jobId), {
+        headers: { 'Accept': 'application/json' }
+      }).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; });
+    })).then(function (states) {
+      var stillActive = states.some(function (j) {
+        return j && (j.status === 'queued' || j.status === 'running');
+      });
+      if (!stillActive) {
+        clearInterval(timer);
+        window.location.reload();
+      }
+    }).catch(function () { /* keep polling on transient errors */ });
+  }, 700);
+})();
+</script>
 </body>
 </html>
